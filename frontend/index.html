@@ -317,6 +317,40 @@
       transition: transform 0.15s ease-out;
     }
 
+    /* Multi-select (Shift+Click) */
+    .item.selected {
+      outline: 2px solid var(--color-primary);
+      outline-offset: -2px;
+      background: var(--color-gray-100);
+    }
+
+    body.selection-mode .item {
+      user-select: none;
+    }
+
+    .selection-bar {
+      position: fixed;
+      left: 0;
+      right: 0;
+      bottom: 76px;
+      margin: 0 auto;
+      width: max-content;
+      max-width: calc(100% - 2 * var(--spacing-lg));
+      display: flex;
+      align-items: center;
+      gap: var(--spacing-md);
+      padding: var(--spacing-sm) var(--spacing-md);
+      background: var(--bg-surface);
+      border: 1px solid var(--color-gray-300);
+      border-radius: var(--radius-md);
+      box-shadow: var(--shadow-md);
+      z-index: 25;
+    }
+
+    .selection-bar.hidden {
+      display: none;
+    }
+
     /* Red delete background behind item (swipe) - only visible when swiped */
     .item::before {
       content: '';
@@ -427,6 +461,13 @@
         </div>
       </div>
     </main>
+
+    <!-- Multi-select action bar -->
+    <div id="selectionBar" class="selection-bar hidden">
+      <span id="selectionCount"></span>
+      <button id="selectionCancel" class="btn btn-secondary">Abbrechen</button>
+      <button id="selectionDelete" class="btn btn-danger">Löschen</button>
+    </div>
 
     <!-- Input Footer -->
     <div id="inputFooter" class="input-footer hidden">
@@ -1220,6 +1261,7 @@
 
       const itemsList = $('itemsList');
       itemsList.innerHTML = '';
+      clearSelection();
 
       const items = (data.items || []).sort((a, b) => {
         if (a.is_completed !== b.is_completed) return a.is_completed - b.is_completed;
@@ -1316,6 +1358,55 @@
       touchCurrentX = 0;
     }, false);
 
+    // Multi-select: Shift+Click toggles an item, Shift+Click on another item selects the range
+    const selectedItemIds = new Set();
+    let selectionAnchorId = null;
+
+    function updateSelectionUI() {
+      document.querySelectorAll('#itemsList [data-item-id]').forEach(el => {
+        el.classList.toggle('selected', selectedItemIds.has(el.dataset.itemId));
+      });
+      const count = selectedItemIds.size;
+      $('selectionBar').classList.toggle('hidden', count === 0);
+      $('selectionCount').textContent = `${count} ausgewählt`;
+      document.body.classList.toggle('selection-mode', count > 0);
+    }
+
+    function clearSelection() {
+      selectedItemIds.clear();
+      selectionAnchorId = null;
+      updateSelectionUI();
+    }
+
+    function handleSelectionClick(itemEl, isShift) {
+      const id = itemEl.dataset.itemId;
+
+      if (isShift && selectionAnchorId !== null && selectionAnchorId !== id) {
+        const els = Array.from(document.querySelectorAll('#itemsList [data-item-id]'));
+        const from = els.findIndex(el => el.dataset.itemId === selectionAnchorId);
+        const to = els.indexOf(itemEl);
+        if (from !== -1 && to !== -1) {
+          els.slice(Math.min(from, to), Math.max(from, to) + 1)
+            .forEach(el => selectedItemIds.add(el.dataset.itemId));
+          updateSelectionUI();
+          return;
+        }
+      }
+
+      if (selectedItemIds.has(id)) {
+        selectedItemIds.delete(id);
+      } else {
+        selectedItemIds.add(id);
+      }
+      selectionAnchorId = id;
+      updateSelectionUI();
+    }
+
+    // Prevent text selection while Shift+clicking rows
+    document.addEventListener('mousedown', (e) => {
+      if (e.shiftKey && e.target.closest('#itemsList .item')) e.preventDefault();
+    });
+
     // Create item element
     function createItemElement(item) {
       const div = document.createElement('div');
@@ -1327,6 +1418,13 @@
       checkbox.type = 'checkbox';
       checkbox.checked = item.is_completed;
       checkbox.className = 'item-checkbox';
+      checkbox.addEventListener('click', (e) => {
+        if (e.shiftKey || selectedItemIds.size > 0) {
+          e.preventDefault();
+          e.stopPropagation();
+          handleSelectionClick(div, e.shiftKey);
+        }
+      });
       checkbox.addEventListener('change', () => toggleItem(item.id, checkbox.checked));
 
       const content = document.createElement('div');
@@ -1355,6 +1453,11 @@
       div.addEventListener('click', (e) => {
         // Don't toggle if clicking delete button or checkbox
         if (e.target.closest('.item-action-btn') || e.target.closest('.item-checkbox')) return;
+        // Shift+Click (or any click while a selection exists) selects instead of toggling
+        if (e.shiftKey || selectedItemIds.size > 0) {
+          handleSelectionClick(div, e.shiftKey);
+          return;
+        }
         // Toggle checkbox
         checkbox.checked = !checkbox.checked;
         toggleItem(item.id, checkbox.checked);
@@ -1478,6 +1581,7 @@
 
     // Remove item from UI
     function removeItemFromUI(itemId) {
+      if (selectedItemIds.delete(String(itemId))) updateSelectionUI();
       const itemEl = document.querySelector(`[data-item-id="${itemId}"]`);
       if (itemEl) {
         itemEl.classList.add('animate-slide-out');
@@ -1488,6 +1592,7 @@
     // Back to lists
     function backToLists() {
       currentList = null;
+      clearSelection();
       $('itemsView').classList.add('hidden');
       $('inputFooter').classList.add('hidden');
       $('listsView').classList.remove('hidden');
@@ -1506,13 +1611,26 @@
     // Delete Confirmation Modal Functions
     function showDeleteConfirmation(itemTitle) {
       const modal = $('deleteModal');
+      modal.querySelector('.delete-modal-header h3').textContent = 'Artikel löschen?';
+      modal.querySelector('.delete-modal-text').textContent = 'Diesen Artikel wirklich löschen? Dies kann nicht rückgängig gemacht werden.';
       $('deleteModalItemName').textContent = `"${itemTitle}"`;
+      modal.classList.remove('hidden');
+    }
+
+    function showBulkDeleteConfirmation(titles) {
+      const modal = $('deleteModal');
+      modal.querySelector('.delete-modal-header h3').textContent = `${titles.length} Artikel löschen?`;
+      modal.querySelector('.delete-modal-text').textContent = 'Diese Artikel wirklich löschen? Dies kann nicht rückgängig gemacht werden.';
+      $('deleteModalItemName').textContent = titles.length > 5
+        ? `${titles.slice(0, 5).join(', ')} … (+${titles.length - 5})`
+        : titles.join(', ');
       modal.classList.remove('hidden');
     }
 
     function hideDeleteModal() {
       const modal = $('deleteModal');
       modal.classList.add('hidden');
+      window.pendingBulkDelete = null;
       // Reset swipe state
       if (window.pendingDeleteItem?.element) {
         window.pendingDeleteItem.element.style.transform = 'translateX(0)';
@@ -1521,7 +1639,24 @@
       window.pendingDeleteItem = null;
     }
 
+    async function confirmBulkDelete() {
+      const elements = window.pendingBulkDelete;
+      hideDeleteModal();
+      clearSelection();
+      await Promise.all(elements.map(el => deleteItem(el.dataset.itemId, el)));
+    }
+
+    $('selectionCancel').addEventListener('click', clearSelection);
+    $('selectionDelete').addEventListener('click', () => {
+      const elements = Array.from(document.querySelectorAll('#itemsList [data-item-id]'))
+        .filter(el => selectedItemIds.has(el.dataset.itemId));
+      if (elements.length === 0) return;
+      window.pendingBulkDelete = elements;
+      showBulkDeleteConfirmation(elements.map(el => el.querySelector('.item-title').textContent));
+    });
+
     async function confirmDelete() {
+      if (window.pendingBulkDelete) return confirmBulkDelete();
       if (!window.pendingDeleteItem) return;
       
       const { id, element, title } = window.pendingDeleteItem;
@@ -1550,6 +1685,8 @@
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !$('deleteModal').classList.contains('hidden')) {
         hideDeleteModal();
+      } else if (e.key === 'Escape' && selectedItemIds.size > 0) {
+        clearSelection();
       }
     });
     
