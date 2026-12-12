@@ -142,6 +142,46 @@ export async function syncHALists() {
 }
 
 /**
+ * Fetch the items of a HA todo list (throws if HA cannot be queried)
+ */
+async function fetchHAItems(client, haEntityId) {
+  const response = await client.post(`/api/services/todo/get_items?return_response`, {
+    entity_id: haEntityId
+  }, { timeout: 15000 });
+
+  const data = response.data;
+  const items = data?.service_response?.[haEntityId]?.items ||
+                data?.[haEntityId]?.items ||
+                data?.response?.[haEntityId]?.items;
+  if (!Array.isArray(items)) {
+    throw new Error(`Unexpected get_items response for ${haEntityId}`);
+  }
+  return items;
+}
+
+/**
+ * Link a local item to a HA item with the same title that is not tracked locally yet.
+ * Returns true if the item has a real HA ID afterwards.
+ */
+function linkUntrackedHAItem(db, item, haItems) {
+  const current = db.prepare('SELECT ha_item_id FROM items WHERE id = ?').get(item.id);
+  if (!current) return true; // deleted meanwhile, nothing to push
+  if (!current.ha_item_id.startsWith('local_')) return true;
+
+  const wanted = item.title.trim().toLowerCase();
+  const isTracked = db.prepare('SELECT 1 FROM items WHERE ha_item_id = ?');
+  const match = haItems.find(h => {
+    const uid = h.uid || h.id;
+    return uid && (h.summary || h.title || '').trim().toLowerCase() === wanted && !isTracked.get(uid);
+  });
+  if (!match) return false;
+
+  db.prepare('UPDATE items SET ha_item_id = ?, ha_synced_at = CURRENT_TIMESTAMP WHERE id = ?')
+    .run(match.uid || match.id, item.id);
+  return true;
+}
+
+/**
  * Fetch and sync items from a specific HA todo list
  */
 export async function syncHAListItems(haEntityId) {
@@ -160,61 +200,8 @@ export async function syncHAListItems(haEntityId) {
 
     console.log(`[syncHAListItems] Found list record, list_id: ${list.id}`);
 
-    // Try to fetch items via service call with return_response
-    let items = [];
-    try {
-      console.log(`[syncHAListItems] Calling HA service: POST /api/services/todo/get_items?return_response`);
-      const response = await client.post(`/api/services/todo/get_items?return_response`, {
-        entity_id: haEntityId
-      });
-
-      console.log(`[syncHAListItems] Service response:`, JSON.stringify(response.data).substring(0, 200));
-      // Extract items from service_response nested structure
-      items = response.data?.service_response?.[haEntityId]?.items || 
-              response.data?.[haEntityId]?.items || 
-              response.data?.response?.[haEntityId]?.items || 
-              [];
-      console.log(`[syncHAListItems] Extracted ${items.length} items from service response`);
-    } catch (serviceError) {
-      console.error(`[syncHAListItems] Service call failed: ${serviceError.message}`);
-      console.warn(`[syncHAListItems] Falling back to direct state query`);
-      
-      // Fallback: get item count from state
-      try {
-        const response = await client.get(`/api/states/${haEntityId}`);
-        const todoState = response.data;
-        
-        // The state value is the count of items
-        const itemCount = parseInt(todoState.state) || 0;
-        console.log(`[syncHAListItems] State query: found ${itemCount} items in ${haEntityId}`);
-        
-        // Note: HA's REST API doesn't return individual items, only the count
-        // Create placeholder items so user sees something was synced
-        if (itemCount > 0) {
-          const existingItems = db.prepare('SELECT id FROM items WHERE list_id = ?').all(list.id);
-          const currentCount = existingItems.length;
-          
-          // If we need more items, create placeholders
-          if (currentCount < itemCount) {
-            console.log(`[syncHAListItems] Creating ${itemCount - currentCount} placeholder items to match HA count`);
-            for (let i = currentCount + 1; i <= itemCount; i++) {
-              const haItemId = `ha-placeholder-${haEntityId}-${i}`;
-              db.prepare(`
-                INSERT OR IGNORE INTO items (ha_item_id, list_id, title, is_completed)
-                VALUES (?, ?, ?, 0)
-              `).run(haItemId, list.id, `Eintrag ${i}`);
-            }
-            items = new Array(itemCount).fill(null);
-          }
-        }
-        
-        console.log(`[syncHAListItems] Fallback: Got ${items.length} items (count-based)`);
-      } catch (fallbackError) {
-        console.error(`[syncHAListItems] Fallback also failed: ${fallbackError.message}`);
-        // Don't throw - just log and continue with 0 items
-        items = [];
-      }
-    }
+    // If HA cannot be queried we must abort: an empty result would delete every local item below
+    const items = await fetchHAItems(client, haEntityId);
 
     console.log(`[syncHAListItems] Processing ${items.length} items`);
 
@@ -237,10 +224,23 @@ export async function syncHAListItems(haEntityId) {
 
     // Insert/update items from HA
     for (const item of items) {
-      if (!item) continue; // Skip null placeholders
+      if (!item) continue;
       try {
         const itemId = item.uid || item.id;
         const title = item.summary || item.title || 'Unnamed item';
+
+        // Adopt a locally created item (local_* ID) instead of inserting a duplicate
+        const known = db.prepare('SELECT id FROM items WHERE ha_item_id = ?').get(itemId);
+        if (!known) {
+          const pending = db.prepare(`
+            SELECT id FROM items
+            WHERE list_id = ? AND ha_item_id LIKE 'local\\_%' ESCAPE '\\' AND LOWER(title) = LOWER(?)
+            ORDER BY id LIMIT 1
+          `).get(list.id, title);
+          if (pending) {
+            db.prepare('UPDATE items SET ha_item_id = ? WHERE id = ?').run(itemId, pending.id);
+          }
+        }
         
         db.prepare(`
           INSERT INTO items (ha_item_id, list_id, title, description, is_completed)
@@ -313,10 +313,18 @@ export async function pushItemToHA(item) {
   }
 }
 
+const itemsBeingCreated = new Set();
+
 /**
- * Create item in Home Assistant
+ * Create item in Home Assistant.
+ * HA's add_item does not return the new UID, so the item is linked afterwards by
+ * looking it up in the list. Without this link the item would stay local_* and be
+ * re-created in HA on every polling cycle.
  */
 export async function createItemInHA(item) {
+  if (itemsBeingCreated.has(item.id)) return;
+  itemsBeingCreated.add(item.id);
+
   try {
     const client = getHAClient();
     const db = getDatabase();
@@ -327,32 +335,29 @@ export async function createItemInHA(item) {
     }
 
     const haEntityId = list.ha_entity_id;
-    console.log(`[createItemInHA] Pushing to HA: "${item.title}" -> ${haEntityId}`);
 
-    // Add new item to HA todo list
-    const response = await client.post(`/api/services/todo/add_item`, {
+    // Already in HA (e.g. earlier attempt succeeded but could not be linked)? Then only link it.
+    if (linkUntrackedHAItem(db, item, await fetchHAItems(client, haEntityId))) {
+      return;
+    }
+
+    console.log(`[createItemInHA] Pushing to HA: "${item.title}" -> ${haEntityId}`);
+    await client.post(`/api/services/todo/add_item`, {
       entity_id: haEntityId,
       item: item.title,
-      description: item.description
-    });
+      description: item.description || undefined
+    }, { timeout: 15000 });
 
-    console.log(`[createItemInHA] Response:`, JSON.stringify(response.data).substring(0, 100));
-
-    // Update local DB with HA item ID
-    // HA returns the item UID in the response
-    if (response.data && response.data[haEntityId]) {
-      const haItemId = response.data[haEntityId];
-      console.log(`[createItemInHA] ✓ Got HA ID: ${haItemId}`);
-      db.prepare('UPDATE items SET ha_item_id = ?, ha_synced_at = CURRENT_TIMESTAMP WHERE id = ?')
-        .run(haItemId, item.id);
-      console.log(`[createItemInHA] ✓ Updated DB with HA ID`);
+    if (linkUntrackedHAItem(db, item, await fetchHAItems(client, haEntityId))) {
+      console.log(`[createItemInHA] ✓ Linked HA item for "${item.title}"`);
     } else {
-      console.warn(`[createItemInHA] ⚠ No HA ID in response, item remains with local_* ID`);
+      console.warn(`[createItemInHA] ⚠ Could not find created item in HA, will link on next sync`);
     }
   } catch (error) {
     console.error(`[createItemInHA] ✗ Error: ${error.message}`);
-    console.error(`[createItemInHA] Stack:`, error.stack);
     throw error;
+  } finally {
+    itemsBeingCreated.delete(item.id);
   }
 }
 

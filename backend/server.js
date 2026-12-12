@@ -36,6 +36,7 @@ import {
   broadcastToUser
 } from './websocket-server.js';
 import { startHAPolling, stopHAPolling } from './ha-polling.js';
+import { cleanupDuplicateItems } from './cleanup-duplicates.js';
 import { startPersonPolling, stopPersonPolling } from './ha-person-polling.js';
 import { SyncManager, NotificationManager } from './sync-manager.js';
 import { getCategory, getAllCategories } from './categories.js';
@@ -1956,12 +1957,27 @@ app.post('/api/lists/:listId/items', verifyToken, async (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    // Smart duplicate detection:
-    // If an item with the same title exists and is completed, uncheck it
+    // Smart duplicate detection (also makes replayed offline requests idempotent):
+    // - same title already active: return it instead of creating another one
+    // - same title completed: uncheck it
+    const normalizedTitle = typeof title === 'string' ? title.trim() : '';
+    if (!normalizedTitle) {
+      return res.status(400).json({ error: 'Title is required' });
+    }
+
+    const activeItem = db.prepare(`
+      SELECT * FROM items
+      WHERE list_id = ? AND LOWER(title) = LOWER(?) AND is_completed = 0
+    `).get(req.params.listId, normalizedTitle);
+
+    if (activeItem) {
+      return res.json({ ...activeItem, message: 'Item already in list' });
+    }
+
     const existingItem = db.prepare(`
       SELECT * FROM items
       WHERE list_id = ? AND LOWER(title) = LOWER(?) AND is_completed = 1
-    `).get(req.params.listId, title);
+    `).get(req.params.listId, normalizedTitle);
 
     if (existingItem) {
       // Reactivate the existing item instead of creating a duplicate
@@ -1970,7 +1986,7 @@ app.post('/api/lists/:listId/items', verifyToken, async (req, res) => {
 
       // Push to HA
       try {
-        await pushItemToHA(existingItem);
+        await pushItemToHA({ ...existingItem, is_completed: 0 });
       } catch (haError) {
         console.warn('Failed to sync to HA:', haError.message);
       }
@@ -1986,7 +2002,7 @@ app.post('/api/lists/:listId/items', verifyToken, async (req, res) => {
     const result = db.prepare(`
       INSERT INTO items (list_id, title, description, ha_item_id)
       VALUES (?, ?, ?, ?)
-    `).run(req.params.listId, title, description, `local_${Date.now()}`);
+    `).run(req.params.listId, normalizedTitle, description ?? null, `local_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
 
     const item = db.prepare('SELECT * FROM items WHERE id = ?').get(result.lastInsertRowid);
 
@@ -2365,7 +2381,7 @@ app.get('/api/health', (req, res) => {
  */
 const wss = initWebSocketServer(server);
 
-server.listen(PORT, '0.0.0.0', () => {
+server.listen(PORT, '0.0.0.0', async () => {
   console.log(`[OK] Shopping List Server running on http://0.0.0.0:${PORT}`);
   console.log(`📱 Open http://localhost:${PORT}/setup.html to initialize`);
   console.log(`[OK] WebSocket ready for real-time sync`);
@@ -2376,6 +2392,12 @@ server.listen(PORT, '0.0.0.0', () => {
   
   if (setupComplete) {
     initHAConnection();
+    // Clean up duplicates from the old sync loop before polling starts (runs once)
+    try {
+      await cleanupDuplicateItems();
+    } catch (error) {
+      console.error('[CLEANUP] Failed:', error.message);
+    }
     // Start HA polling for real-time updates
     startHAPolling();
     // Start person location polling for zone-aware recommendations

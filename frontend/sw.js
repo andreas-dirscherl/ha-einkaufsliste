@@ -124,20 +124,22 @@ async function queueOfflineRequest(request) {
     timestamp: Date.now()
   };
 
-  await db.add('pending-requests', offlineRequest);
-  console.log('Offline request queued:', offlineRequest);
+  await new Promise((resolve, reject) => {
+    const req = pendingStore(db).add(offlineRequest);
+    req.onsuccess = () => resolve();
+    req.onerror = () => reject(req.error);
+  });
+  db.close();
+  console.log('Offline request queued:', offlineRequest.id);
   
   // Register background sync to process offline requests when online
-  if ('serviceWorkerContainer' in navigator) {
-    try {
-      const registration = await self.registration;
-      if ('sync' in registration) {
-        await registration.sync.register('sync-offline-requests');
-        console.log('Background sync registered');
-      }
-    } catch (error) {
-      console.log('Background sync not available:', error);
+  try {
+    if ('sync' in self.registration) {
+      await self.registration.sync.register('sync-offline-requests');
+      console.log('Background sync registered');
     }
+  } catch (error) {
+    console.log('Background sync not available:', error);
   }
 }
 
@@ -149,10 +151,7 @@ function openOfflineDB() {
     const request = indexedDB.open(OFFLINE_DB, 1);
 
     request.onerror = () => reject(request.error);
-    request.onsuccess = () => {
-      const db = request.result;
-      resolve(db.transaction('pending-requests', 'readwrite').objectStore('pending-requests'));
-    };
+    request.onsuccess = () => resolve(request.result);
 
     request.onupgradeneeded = (event) => {
       const db = event.target.result;
@@ -161,6 +160,11 @@ function openOfflineDB() {
       }
     };
   });
+}
+
+// A transaction auto-commits when idle, so every operation needs its own one
+function pendingStore(db) {
+  return db.transaction('pending-requests', 'readwrite').objectStore('pending-requests');
 }
 
 /**
@@ -172,13 +176,18 @@ self.addEventListener('sync', (event) => {
   }
 });
 
+let syncInProgress = false;
+
 /**
  * Sync pending offline requests
  */
 async function syncOfflineRequests() {
+  if (syncInProgress) return;
+  syncInProgress = true;
+
   try {
     const db = await openOfflineDB();
-    const requests = await getAllFromStore(db);
+    const requests = await getAllFromStore(pendingStore(db));
 
     for (const offlineRequest of requests) {
       try {
@@ -188,18 +197,22 @@ async function syncOfflineRequests() {
           body: offlineRequest.body
         });
 
-        if (response.ok) {
-          // Remove from queue
-          await removeFromStore(db, offlineRequest.id);
-          console.log('Synced offline request:', offlineRequest.id);
+        // Keep only requests that failed on the server side; 2xx/4xx must not be replayed again
+        if (response.status < 500) {
+          await removeFromStore(pendingStore(db), offlineRequest.id);
+          console.log('Synced offline request:', offlineRequest.id, response.status);
         }
       } catch (error) {
         console.log('Failed to sync request:', offlineRequest.id, error);
         // Will retry on next sync
       }
     }
+
+    db.close();
   } catch (error) {
     console.error('Sync failed:', error);
+  } finally {
+    syncInProgress = false;
   }
 }
 

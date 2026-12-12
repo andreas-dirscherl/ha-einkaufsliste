@@ -462,17 +462,17 @@
 
     // Register Service Worker for PWA
     if ('serviceWorker' in navigator) {
-      // Cache-busting: Force update check with timestamp
-      navigator.serviceWorker.register(`/sw.js?v=${Date.now()}`).then(registration => {
+      // sw.js is always revalidated by the browser, no cache-busting URL needed
+      // (a changing script URL would install a new worker and reload the page on every load)
+      navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then(registration => {
         console.log('Service Worker registered');
         
-        // Check for updates immediately and every minute
+        // Check for updates immediately and every 10 minutes
         registration.update().catch(err => console.log('[PWA] Initial update check failed:', err));
         
         setInterval(() => {
-          console.log('[PWA] Checking for updates...');
           registration.update().catch(err => console.log('[PWA] Update check failed:', err));
-        }, 1 * 60 * 1000); // Check every minute instead of 5
+        }, 10 * 60 * 1000);
         
         // Listen for new service worker
         registration.addEventListener('updatefound', () => {
@@ -488,10 +488,13 @@
           });
         });
         
-        // Listen for controller change (when new SW takes over)
+        // Reload once when a new SW takes over (not on first install, not in a loop)
+        const hadController = !!navigator.serviceWorker.controller;
+        let reloading = false;
         navigator.serviceWorker.addEventListener('controllerchange', () => {
+          if (!hadController || reloading) return;
+          reloading = true;
           console.log('[PWA] Service Worker updated! Reloading page...');
-          // Reload page to use new version
           window.location.reload();
         });
         

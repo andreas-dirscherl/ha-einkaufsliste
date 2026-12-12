@@ -8,7 +8,8 @@ import { syncHALists, syncHAListItems, createItemInHA } from './ha-integration.j
 import { broadcastToList } from './websocket-server.js';
 
 let pollingInterval = null;
-const POLLING_INTERVAL_MS = 3000; // Poll every 3 seconds (faster real-time updates)
+let cycleRunning = false;
+const POLLING_INTERVAL_MS = 5000;
 
 /**
  * Start HA polling and broadcasting
@@ -38,6 +39,9 @@ export function stopHAPolling() {
  * Run one polling cycle
  */
 async function runHAPollingCycle() {
+  // Never let cycles overlap (slow HA would otherwise pile up requests and hang the container)
+  if (cycleRunning) return;
+  cycleRunning = true;
   try {
     const db = getDatabase();
 
@@ -84,6 +88,8 @@ async function runHAPollingCycle() {
     }
   } catch (error) {
     console.error('[POLLING] Fatal error in polling cycle:', error.message);
+  } finally {
+    cycleRunning = false;
   }
 }
 
