@@ -170,6 +170,15 @@ function createTables() {
     )
   `);
 
+  // Items deleted by the user whose removal in HA is not yet confirmed (prevents re-import by sync)
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS deleted_items (
+      ha_item_id TEXT PRIMARY KEY,
+      list_id INTEGER NOT NULL,
+      deleted_at DATETIME DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
   // Offline sync queue (for PWA offline changes)
   db.exec(`
     CREATE TABLE IF NOT EXISTS sync_queue (

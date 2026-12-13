@@ -2102,7 +2102,11 @@ app.delete('/api/items/:itemId', verifyToken, async (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
-    // Delete locally first
+    // Delete locally first; remember the HA id so sync cannot bring the item back
+    if (item.ha_item_id && !item.ha_item_id.startsWith('local_')) {
+      db.prepare('INSERT OR IGNORE INTO deleted_items (ha_item_id, list_id) VALUES (?, ?)')
+        .run(item.ha_item_id, item.list_id);
+    }
     db.prepare('DELETE FROM items WHERE id = ?').run(req.params.itemId);
 
     // Delete from HA in background

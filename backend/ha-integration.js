@@ -201,7 +201,25 @@ export async function syncHAListItems(haEntityId) {
     console.log(`[syncHAListItems] Found list record, list_id: ${list.id}`);
 
     // If HA cannot be queried we must abort: an empty result would delete every local item below
-    const items = await fetchHAItems(client, haEntityId);
+    const fetchedItems = await fetchHAItems(client, haEntityId);
+
+    // Items the user deleted: never re-import them, and retry the HA delete until HA confirms it.
+    // This also covers a poll that fetched its HA snapshot just before the delete went through.
+    const inHA = new Set(fetchedItems.map(i => i.uid || i.id));
+    const hidden = new Set();
+    for (const { ha_item_id } of db.prepare('SELECT ha_item_id FROM deleted_items WHERE list_id = ?').all(list.id)) {
+      if (inHA.has(ha_item_id)) {
+        hidden.add(ha_item_id);
+        try {
+          await deleteItemFromHA({ list_id: list.id, ha_item_id, title: ha_item_id });
+        } catch (error) {
+          // retried on next cycle
+        }
+      } else {
+        db.prepare('DELETE FROM deleted_items WHERE ha_item_id = ?').run(ha_item_id);
+      }
+    }
+    const items = fetchedItems.filter(i => !hidden.has(i.uid || i.id));
 
     console.log(`[syncHAListItems] Processing ${items.length} items`);
 

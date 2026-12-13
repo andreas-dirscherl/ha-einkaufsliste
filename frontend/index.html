@@ -1520,7 +1520,14 @@
 
     // Delete item
     async function deleteItem(itemId, element) {
-      await apiCall('DELETE', `/api/items/${itemId}`);
+      const result = await apiCall('DELETE', `/api/items/${itemId}`);
+      // Offline deletes are queued by the service worker (202), so those count as done
+      if (!result?.success && !String(result?.error || '').startsWith('Offline')) {
+        // Server did not delete it: bring the item back instead of pretending
+        element.classList.remove('animate-slide-out');
+        if (currentList) loadListItems(currentList);
+        return;
+      }
       element.classList.add('animate-slide-out');
       setTimeout(() => element.remove(), 200);
       if (wsClient?.isConnected()) {
