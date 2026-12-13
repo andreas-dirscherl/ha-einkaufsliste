@@ -1,6 +1,6 @@
-const CACHE_NAME = 'einkaufsliste-v1';
+const CACHE_NAME = 'einkaufsliste-v2';
 const OFFLINE_DB = 'einkaufsliste-offline';
-const API_CACHE = 'einkaufsliste-api-v1';
+const API_CACHE = 'einkaufsliste-api-v2';
 
 // Force cache invalidation on every deployment
 const CACHE_VERSION = new Date().toISOString().split('T')[0]; // Daily update
@@ -46,27 +46,23 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // Static assets: Cache first, network fallback
+  // Static assets: network first so a stale cached page (with old reload/sync code) can never stick
+  if (request.method !== 'GET') return;
   event.respondWith(
-    caches.match(request).then((response) => {
-      if (response) return response;
-
-      return fetch(request).then((response) => {
-        // Cache successful responses
-        if (response && response.status === 200 && request.method === 'GET') {
-          const responseClone = response.clone();
-          caches.open(CACHE_WITH_VERSION).then((cache) => {
-            cache.put(request, responseClone);
-          });
-        }
-        return response;
-      }).catch(() => {
-        // Return offline page for navigation requests
-        if (request.mode === 'navigate') {
-          return caches.match('/index.html');
-        }
-        return new Response('Offline', { status: 503 });
-      });
+    fetch(request).then((response) => {
+      if (response && response.status === 200) {
+        const responseClone = response.clone();
+        caches.open(CACHE_WITH_VERSION).then((cache) => cache.put(request, responseClone));
+      }
+      return response;
+    }).catch(async () => {
+      const cached = await caches.match(request);
+      if (cached) return cached;
+      // Return offline page for navigation requests
+      if (request.mode === 'navigate') {
+        return caches.match('/index.html');
+      }
+      return new Response('Offline', { status: 503 });
     })
   );
 });
@@ -189,7 +185,18 @@ async function syncOfflineRequests() {
     const db = await openOfflineDB();
     const requests = await getAllFromStore(pendingStore(db));
 
+    // Old versions never cleared the queue, so it may hold many identical entries:
+    // replay each distinct request once, drop the rest and anything older than 24h
+    const seen = new Set();
     for (const offlineRequest of requests) {
+      const key = `${offlineRequest.method} ${offlineRequest.url} ${offlineRequest.body}`;
+      const stale = Date.now() - offlineRequest.timestamp > 24 * 60 * 60 * 1000;
+      if (stale || seen.has(key)) {
+        await removeFromStore(pendingStore(db), offlineRequest.id);
+        continue;
+      }
+      seen.add(key);
+
       try {
         const response = await fetch(offlineRequest.url, {
           method: offlineRequest.method,

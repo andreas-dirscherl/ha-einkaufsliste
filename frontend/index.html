@@ -1497,7 +1497,7 @@
       } else {
         // Create new item
         const result = await apiCall('POST', `/api/lists/${currentList}/items`, { title });
-        if (result) {
+        if (result?.id) {
           addItemToUI(result); // Use addItemToUI for proper sorting
           if (wsClient?.isConnected()) {
             wsClient.syncItemChange(currentList, 'create', result.id, result);
